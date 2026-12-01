@@ -16,6 +16,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 
+from sglang.srt.multimodal.pil_resize import resize_bicubic
+
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
@@ -165,6 +167,32 @@ def patchify_image_rust(image, args, *, resize_patchify):
     p = plan["patch_size"]
     h, w = plan["height"] // p, plan["width"] // p
     patches = torch.from_numpy(bits).view(torch.bfloat16).view(h * w, 3, p, p)
+    return patches, h, w, lh, lw
+
+
+# patchify_image's value for each uint8 level, by its own float32 ops on the CPU.
+_NORMALIZED_LEVELS = ((torch.arange(256, dtype=torch.float32) / 255 - 0.5) / 0.5).to(
+    torch.bfloat16
+)
+
+
+def patchify_image_on_device(image, args, *, device):
+    """patchify_image's output bit for bit, resized, padded and patchified on `device`."""
+    pixels, plan, lh, lw = prepare_image(image, args)
+    height, width = plan["height"], plan["width"]
+    resize_h, resize_w = plan["resize_h"], plan["resize_w"]
+    canvas = torch.full((3, height, width), 127, dtype=torch.uint8, device=device)
+    # ImageOps.contain makes an empty image when a side rounds to 0.
+    if resize_h and resize_w:
+        resized = resize_bicubic(
+            torch.from_numpy(pixels).to(device).permute(2, 0, 1), (resize_h, resize_w)
+        )
+        top, left = plan["top"], plan["left"]
+        canvas[:, top : top + resize_h, left : left + resize_w] = resized
+    x = _NORMALIZED_LEVELS.to(device)[canvas.long()]
+    p = plan["patch_size"]
+    h, w = height // p, width // p
+    patches = x.reshape(3, h, p, w, p).permute(1, 3, 0, 2, 4).reshape(h * w, 3, p, p)
     return patches, h, w, lh, lw
 
 
