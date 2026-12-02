@@ -21,11 +21,15 @@ turns     a later turn adds one image behind the expanded prefix
           -> test_partial_expansion_adds_the_new_turns_image
 mrope     the scheduler's M-RoPE fallback returns none for two images
           -> test_scheduler_mrope_fallback_takes_two_images
-media     video and audio are request errors; a GPU image decoder or device is rejected,
-          in the config or per call; a text-only checkpoint takes text and rejects images,
-          also cached by one with a vision tower
-          -> test_video_and_audio_are_rejected, test_gpu_image_options_are_rejected,
+media     video and audio are request errors; a GPU image decoder or a device other than
+          the CPU or an indexed CUDA one is rejected, in the config or per call, and only
+          CUDA reaches the item options; a text-only checkpoint takes text and rejects
+          images, also cached by one with a vision tower
+          -> test_video_and_audio_are_rejected, test_image_device_options,
              test_text_only_checkpoint_rejects_images
+device    the integer resize equals PIL's BICUBIC in both pass orders, through clipping and
+          upscales; patches made with it equal patchify_image's, as on a CUDA device
+          -> test_on_device_patches_match_pil_bit_for_bit
 """
 
 import asyncio
@@ -44,6 +48,12 @@ from transformers import PretrainedConfig, PreTrainedTokenizerFast
 from sglang.srt.configs.deepseek_v41 import DeepseekV41Config
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.multimodal_processor import get_mm_processor
+from sglang.srt.multimodal.deepseek_v41_image_processing import (
+    patchify_image,
+    patchify_image_on_device,
+)
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.pil_resize import resize_bicubic
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.multimodal.token_space_mm_process.models.deepseek_v41 import (
     DeepseekV41TokenSpaceProcessStrategy,
@@ -222,7 +232,7 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
         self.assertNotEqual(wide.hash, tall.hash)
 
     def test_a_cpu_image_device_reads_the_same_cache_entry(self):
-        """Patches are made on the CPU anyway, so naming it keeps the cache key: a trainer
+        """PIL makes the patches either way, so naming the CPU keeps the cache key: a trainer
         that names it reads the entries a server that names no device wrote."""
         processor = TokenSpaceProcessor.for_strategy(
             DeepseekV41TokenSpaceProcessStrategy
@@ -376,12 +386,15 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
                         processor.process(self.images[:1], input_ids=[1, IMAGE])
                     )
 
-    def test_gpu_image_options_are_rejected(self):
-        """Patches are made from PIL images on the CPU; a GPU decoder or device would be
-        ignored, so it is an error, in the config or per call."""
+    def test_image_device_options(self):
+        """Patches come from PIL images, made on the CPU or a CUDA device with its index: a GPU
+        decoder or another device is an error, in the config or per call, also when every
+        image hits."""
         for mm_process_config, message in (
             ({"image_decoder": "nvjpeg"}, "image_decoder must be 'pil'"),
-            ({"image": {"device": "cuda:0"}}, r"\['device'\] must be 'cpu'"),
+            ({"image": {"device": "xpu"}}, r"\['device'\] must be 'cpu', 'cuda:N'"),
+            # The CUDA memory pool needs the index.
+            ({"image": {"device": "cuda"}}, r"\['device'\] must be 'cpu', 'cuda:N'"),
         ):
             with (
                 self.subTest(mm_process_config=mm_process_config),
@@ -391,37 +404,88 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
                     _config(), self.tokenizer, mm_process_config=mm_process_config
                 )
         # An explicit null leaves the device unset, as elsewhere in the framework.
-        DeepseekV41TokenSpaceProcessStrategy(
-            _config(), self.tokenizer, mm_process_config={"image": {"device": None}}
-        )
+        for device in (None, "cuda:1"):
+            DeepseekV41TokenSpaceProcessStrategy(
+                _config(),
+                self.tokenizer,
+                mm_process_config={"image": {"device": device}},
+            )
+        # Only CUDA reaches process_image and the cache key; "cpu" shares the unset key.
+        strategy = DeepseekV41TokenSpaceProcessStrategy(_config(), self.tokenizer)
+        for device, kept in ((None, None), ("cpu", None), ("cuda:0", "cuda:0")):
+            with self.subTest(image_device=device):
+                options = strategy.resolve_media_options(
+                    self.tokenizer, image_device=device
+                )
+                self.assertEqual(options[Modality.IMAGE].get("device"), kept)
         processor = TokenSpaceProcessor.for_strategy(
             DeepseekV41TokenSpaceProcessStrategy
-        )(_config(), self.tokenizer)
+        )(_config(), self.tokenizer, item_feature_cache={})
         self.addCleanup(processor.shutdown)
-        with (
-            self.subTest(image_device="cuda:0"),
-            self.assertRaisesRegex(ValueError, "image_device must be 'cpu'"),
+        for cache in ("miss", "hit"):
+            for device in ("xpu", "cuda"):
+                with (
+                    self.subTest(image_device=device, cache=cache),
+                    self.assertRaisesRegex(
+                        ValueError, "image_device must be 'cpu', 'cuda:N'"
+                    ),
+                ):
+                    asyncio.run(
+                        processor.process(
+                            self.images[:1], input_ids=[IMAGE], image_device=device
+                        )
+                    )
+            # All hits, where process_image never runs: the check comes before the lookup.
+            asyncio.run(processor.process(self.images[:1], input_ids=[IMAGE]))
+
+    def test_on_device_patches_match_pil_bit_for_bit(self):
+        """A float resize rounds differently from PIL; the integer one must not, in either pass
+        order (Pillow 13 shrinks a tall image vertically first), through clipping and upscales.
+        Run on the CPU here, the same integer ops as on a CUDA device."""
+        noise = np.random.RandomState(0)
+        for (width, height), size in (
+            ((97, 61), (40, 33)),
+            ((50, 400), (48, 30)),
+            ((64, 30), (64, 90)),
+            ((7, 5), (120, 70)),
         ):
-            asyncio.run(
-                processor.process(
-                    self.images[:1], input_ids=[IMAGE], image_device="cuda:0"
-                )
-            )
-        # All hits, where process_image never runs: the check comes before the lookup.
-        cached = TokenSpaceProcessor.for_strategy(DeepseekV41TokenSpaceProcessStrategy)(
-            _config(), self.tokenizer, item_feature_cache={}
+            # Alternating black and white overshoots, so the clip to uint8 matters.
+            checker = np.indices((height, width)).sum(0) % 2 * 255
+            for name, pixels in (
+                ("noise", noise.randint(0, 256, (height, width, 3))),
+                ("checker", np.repeat(checker[..., None], 3, axis=2)),
+            ):
+                pixels = pixels.astype(np.uint8)
+                with self.subTest(size=(width, height), resized=size, pixels=name):
+                    expected = Image.fromarray(pixels).resize(
+                        size, Image.Resampling.BICUBIC
+                    )
+                    resized = resize_bicubic(
+                        torch.from_numpy(pixels).permute(2, 0, 1), size[::-1]
+                    )
+                    np.testing.assert_array_equal(
+                        resized.permute(1, 2, 0).numpy(), np.asarray(expected)
+                    )
+        # The checkpoint's vision config resizes the test images to real sizes.
+        real = _config(
+            vision_patch_size=14,
+            vision_downsample_ratio=3,
+            vision_max_n_token=1024,
+            vision_min_pixels=295936,
+            vision_max_wh_ratio=None,
         )
-        self.addCleanup(cached.shutdown)
-        asyncio.run(cached.process(self.images[:1], input_ids=[IMAGE]))
-        with (
-            self.subTest(image_device="cuda:0", cache="hit"),
-            self.assertRaisesRegex(ValueError, "image_device must be 'cpu'"),
+        images = [Image.open(io.BytesIO(data)) for data in self.images]
+        # A side that rounds to 0 leaves only padding.
+        images.append(Image.new("RGB", (3000, 1), (10, 20, 30)))
+        for (name, args), image in itertools.product(
+            (("test", _config()), ("real", real)), images
         ):
-            asyncio.run(
-                cached.process(
-                    self.images[:1], input_ids=[IMAGE], image_device="cuda:0"
-                )
-            )
+            with self.subTest(config=name, size=image.size, mode=image.mode):
+                expected = patchify_image(image, args)
+                patches = patchify_image_on_device(image, args, device="cpu")
+                self.assertEqual(patches[1:], expected[1:])
+                self.assertEqual(patches[0].dtype, expected[0].dtype)
+                self.assertTrue(torch.equal(patches[0], expected[0]))
 
     def test_served_patches_are_a_copy_of_the_cached_ones(self):
         """A lone image's served patches are a copy: a consumer editing them in place must

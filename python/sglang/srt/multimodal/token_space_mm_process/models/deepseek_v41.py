@@ -13,6 +13,7 @@ import torch
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     num_image_tokens,
     patchify_image,
+    patchify_image_on_device,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
@@ -39,17 +40,23 @@ class _VisionSettings(msgspec.Struct, frozen=True):
     vision_max_wh_ratio: int | None
 
 
-def _check_image_device(device, *, source):
-    # Patches are made on the CPU, so another device would be ignored without this.
-    if device is not None and torch.device(device).type != "cpu":
+def _cuda_image_device(device, *, source):
+    """The CUDA device to patchify on, or None for PIL on the CPU."""
+    if device is None or torch.device(device).type == "cpu":
+        return None
+    # The index is required: the processor's temporary CUDA memory pool rejects a bare
+    # "cuda", and serving names no GPU for this strategy as it does for Qwen's.
+    if torch.device(device).type != "cuda" or torch.device(device).index is None:
         raise ValueError(
-            f"DeepSeek-V4.1 patchifies on the CPU, so {source} must be 'cpu' "
-            f"or unset, not {device!r}"
+            f"DeepSeek-V4.1 patchifies on the CPU or a CUDA device with its index, so "
+            f"{source} must be 'cpu', 'cuda:N' or unset, not {device!r}"
         )
+    return device
 
 
 class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
-    """ViT patches and grids, from the legacy processor's PIL backend."""
+    """ViT patches and grids, from the legacy processor's PIL backend or, on a CUDA
+    image device, the same bits from integer torch ops."""
 
     # As DeepseekV41Config normalizes it; a checkpoint's own config names DeepseekV41ForCausalLM.
     models = ("DeepseekV4ForCausalLM",)
@@ -65,7 +72,7 @@ class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     gpu_image_decode = False
 
     # Adapted from sglang.srt.multimodal.processors.deepseek_v41.DeepseekV41ImageProcessor.__init__,
-    # without the Rust and GPU image processor switch.
+    # without the Rust switch; a CUDA image device replaces its GPU backend.
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         super().__init__(hf_config, processor, mm_process_config=mm_process_config)
         if self.gpu_image_decode:
@@ -73,7 +80,7 @@ class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                 "mm_process_config image_decoder must be 'pil' for DeepSeek-V4.1, "
                 "which patchifies PIL images"
             )
-        _check_image_device(
+        _cuda_image_device(
             self.image_config.get("device"),
             source="mm_process_config['image']['device']",
         )
@@ -105,10 +112,13 @@ class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             processor, image_device=image_device, video_device=video_device
         )
         # A trainer can pass the device per call, past the check in __init__.
-        # Dropping it gives a call naming "cpu" and one naming nothing one cache key.
-        _check_image_device(
-            options[Modality.IMAGE].pop("device", None), source="image_device"
+        # Only CUDA is kept: a call naming "cpu" and one naming nothing share a cache key.
+        image_options = options[Modality.IMAGE]
+        device = _cuda_image_device(
+            image_options.pop("device", None), source="image_device"
         )
+        if device is not None:
+            image_options["device"] = device
         return options
 
     def load_image(self, source):
@@ -123,9 +133,13 @@ class DeepseekV41TokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
     def load_audio(self, source):
         raise ValueError("DeepSeek-V4.1 takes image input only, not audio")
 
-    def process_image(self, image, processor, preprocess_kwargs, **kwargs):
-        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = patchify_image(
-            image=image, args=self._vision
+    def process_image(
+        self, image, processor, preprocess_kwargs, *, device=None, **kwargs
+    ):
+        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = (
+            patchify_image(image=image, args=self._vision)
+            if device is None
+            else patchify_image_on_device(image, self._vision, device=device)
         )
         return {
             "pixel_values": patches,
