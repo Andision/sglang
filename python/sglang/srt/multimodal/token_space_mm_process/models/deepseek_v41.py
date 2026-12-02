@@ -44,10 +44,12 @@ def _cuda_image_device(device, *, source):
     """The CUDA device to patchify on, or None for PIL on the CPU."""
     if device is None or torch.device(device).type == "cpu":
         return None
-    if torch.device(device).type != "cuda":
+    # The index is required: the processor's temporary CUDA memory pool rejects a bare
+    # "cuda", and serving names no GPU for this strategy as it does for Qwen's.
+    if torch.device(device).type != "cuda" or torch.device(device).index is None:
         raise ValueError(
-            f"DeepSeek-V4.1 patchifies on the CPU or a CUDA device, so {source} "
-            f"must be 'cpu', a CUDA device or unset, not {device!r}"
+            f"DeepSeek-V4.1 patchifies on the CPU or a CUDA device with its index, so "
+            f"{source} must be 'cpu', 'cuda:N' or unset, not {device!r}"
         )
     return device
 

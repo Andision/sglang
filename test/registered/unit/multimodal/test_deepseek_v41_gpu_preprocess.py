@@ -1,6 +1,6 @@
 """DeepSeek-V4.1 token-space patches made on a CUDA image device; no weights.
 
-serving   a request served with mm_process_config's image device on CUDA == served on the
+serving   a request served with mm_process_config's image device on cuda:0 == served on the
           CPU, bit for bit: patches, grids, offsets, IDs; both pass orders, an upscale and a
           side that rounds to 0, with the checkpoint's vision config
           -> test_cuda_patches_match_the_cpu_ones
@@ -134,7 +134,7 @@ class TestDeepseekV41GpuPreprocess(CustomTestCase):
                     image_data=self.images, input_text=input_ids
                 )
             )
-            for mm_process_config in ({}, {"image": {"device": "cuda"}})
+            for mm_process_config in ({}, {"image": {"device": "cuda:0"}})
         ]
         cpu, cuda = outputs
         self.assertEqual(cuda.input_ids, cpu.input_ids)
@@ -155,7 +155,7 @@ class TestDeepseekV41GpuPreprocess(CustomTestCase):
         )
         with tempfile.TemporaryDirectory() as cache_dir:
             processor = self._core(
-                image_device="cuda",
+                image_device="cuda:0",
                 keep_on_device=True,
                 cache=DiskPreprocessCache(cache_dir),
             )

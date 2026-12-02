@@ -22,9 +22,9 @@ turns     a later turn adds one image behind the expanded prefix
 mrope     the scheduler's M-RoPE fallback returns none for two images
           -> test_scheduler_mrope_fallback_takes_two_images
 media     video and audio are request errors; a GPU image decoder or a device other than
-          the CPU or CUDA is rejected, in the config or per call, and only CUDA reaches the
-          item options; a text-only checkpoint takes text and rejects images, also cached
-          by one with a vision tower
+          the CPU or an indexed CUDA one is rejected, in the config or per call, and only
+          CUDA reaches the item options; a text-only checkpoint takes text and rejects
+          images, also cached by one with a vision tower
           -> test_video_and_audio_are_rejected, test_image_device_options,
              test_text_only_checkpoint_rejects_images
 device    the integer resize equals PIL's BICUBIC in both pass orders, through clipping and
@@ -387,11 +387,14 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
                     )
 
     def test_image_device_options(self):
-        """Patches come from PIL images, made on the CPU or a CUDA device: a GPU decoder or
-        another device is an error, in the config or per call, also when every image hits."""
+        """Patches come from PIL images, made on the CPU or a CUDA device with its index: a GPU
+        decoder or another device is an error, in the config or per call, also when every
+        image hits."""
         for mm_process_config, message in (
             ({"image_decoder": "nvjpeg"}, "image_decoder must be 'pil'"),
-            ({"image": {"device": "xpu"}}, r"\['device'\] must be 'cpu', a CUDA"),
+            ({"image": {"device": "xpu"}}, r"\['device'\] must be 'cpu', 'cuda:N'"),
+            # The CUDA memory pool needs the index.
+            ({"image": {"device": "cuda"}}, r"\['device'\] must be 'cpu', 'cuda:N'"),
         ):
             with (
                 self.subTest(mm_process_config=mm_process_config),
@@ -409,7 +412,7 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
             )
         # Only CUDA reaches process_image and the cache key; "cpu" shares the unset key.
         strategy = DeepseekV41TokenSpaceProcessStrategy(_config(), self.tokenizer)
-        for device, kept in ((None, None), ("cpu", None), ("cuda", "cuda")):
+        for device, kept in ((None, None), ("cpu", None), ("cuda:0", "cuda:0")):
             with self.subTest(image_device=device):
                 options = strategy.resolve_media_options(
                     self.tokenizer, image_device=device
@@ -420,17 +423,18 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
         )(_config(), self.tokenizer, item_feature_cache={})
         self.addCleanup(processor.shutdown)
         for cache in ("miss", "hit"):
-            with (
-                self.subTest(image_device="xpu", cache=cache),
-                self.assertRaisesRegex(
-                    ValueError, "image_device must be 'cpu', a CUDA"
-                ),
-            ):
-                asyncio.run(
-                    processor.process(
-                        self.images[:1], input_ids=[IMAGE], image_device="xpu"
+            for device in ("xpu", "cuda"):
+                with (
+                    self.subTest(image_device=device, cache=cache),
+                    self.assertRaisesRegex(
+                        ValueError, "image_device must be 'cpu', 'cuda:N'"
+                    ),
+                ):
+                    asyncio.run(
+                        processor.process(
+                            self.images[:1], input_ids=[IMAGE], image_device=device
+                        )
                     )
-                )
             # All hits, where process_image never runs: the check comes before the lookup.
             asyncio.run(processor.process(self.images[:1], input_ids=[IMAGE]))
 
