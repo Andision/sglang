@@ -9,6 +9,7 @@ expand_token_placeholders(IDs, spec, start_len)
 strategy.locate_media(expanded IDs, media, spec) -> tower output spans per media
   [t I I t V V ts V V t I] -> each modality in list order; the video splits at ts
   [I I I] for two images -> one run divided by their counts
+  [V ts V V] for two videos -> the split video ends at its count, inside the run
   placeholder tokens without media (prefix media not sent) -> ValueError
 
 TokenSpaceProcessor.process(media, IDs)
@@ -37,8 +38,10 @@ get_mm_processor -> TokenSpaceSGLangProcessor
   budget or trusted URLs without --enable-token-space-preprocess-cache -> the core caches nothing
   --token-space-preprocess-cache-dir -> the core caches on disk; the check rate reaches the core
   adjacent images -> two offsets from mm_spans, not one scanned run
+  M-RoPE fallback -> none for a spec without M-RoPE, also for int item fields; else the strategy's
   equal features, different grids -> different item hashes
   equal feature bytes, different feature shapes -> different item hashes
+  a layout field as an int or as its int64 tensor -> the same item hash
   chat turns' media + partially expanded IDs -> prefix kept, new turn expanded
 """
 
@@ -66,6 +69,7 @@ from sglang.srt.managers.multimodal_processor import (
     get_mm_processor,
     import_processors,
 )
+from sglang.srt.managers.schedule_batch import MultimodalDataItem
 from sglang.srt.multimodal.cache import DiskPreprocessCache, MultimodalPreprocessCache
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
@@ -227,6 +231,16 @@ class TestLocateMedia(unittest.TestCase):
                 [IMAGE] * 3, _IMAGES_THEN_VIDEO[:2], {IMAGE: [[IMAGE, IMAGE], [IMAGE]]}
             ),
             [[(0, 2)], [(2, 3)]],
+        )
+        # A video split by a timestamp stops at its count even where the next one's
+        # tokens continue its last run.
+        self.assertEqual(
+            strategy.locate_media(
+                [VIDEO, TEXT, VIDEO, VIDEO],
+                [(Modality.VIDEO,), (Modality.VIDEO,)],
+                {VIDEO: [[VIDEO, TEXT, VIDEO], [VIDEO]]},
+            ),
+            [[(0, 1), (2, 3)], [(3, 4)]],
         )
 
     def test_rejects_placeholder_tokens_the_request_has_no_media_for(self):
@@ -583,8 +597,13 @@ _LOADER_ATTRIBUTES = (
     "video_preprocessing_device",
     "supports_mm_processor_concurrency",
 )
-# A strategy that composites alpha as the model's reference pipeline does, where the legacy processor only drops it.
-_STRATEGY_RGB_CONVERSION = {"QwenTokenSpaceProcessStrategy": "white"}
+# Loader defaults a strategy sets apart from its legacy processor.
+_STRATEGY_LOADER_OVERRIDES = {
+    # Composites alpha as the model's reference pipeline does; legacy only drops it.
+    "QwenTokenSpaceProcessStrategy": {"rgb_conversion": "white"},
+    # Images only: a video request fails before any video is preprocessed.
+    "Glm5NextTokenSpaceProcessStrategy": {"video_preprocessing_device": None},
+}
 
 
 class _StopInit(Exception):
@@ -642,14 +661,26 @@ _MODEL_TYPES_BY_ARCH = {
     "Qwen3_5ForCausalLMMTP": ("qwen3_5",),
     "Qwen3OmniMoeForConditionalGeneration": ("qwen3_omni_moe",),
     "Qwen4ExpForConditionalGeneration": ("qwen4_exp",),
+    "Glm5NextForConditionalGeneration": ("glm5_next",),
     "InklingForConditionalGeneration": ("inkling_mm_model",),
+    "DeepseekV4ForCausalLM": ("deepseek_v41",),
 }
 
 
 class TestTokenSpaceSGLangProcessor(unittest.TestCase):
     def test_strategies_keep_the_legacy_processor_defaults(self):
         """A token-space model loads and schedules media like the legacy processor it replaces,
-        except the alpha compositing `_STRATEGY_RGB_CONVERSION` records for it."""
+        except the defaults `_STRATEGY_LOADER_OVERRIDES` records for it."""
+        reset_context()
+        self.addCleanup(reset_context)
+        # Legacy V4.1 reads the image backend before the shared base; pil keeps it off
+        # the Rust extension.
+        publish(
+            ServerArgs(
+                model_path="dummy", model_impl="sglang", image_processor_backend="pil"
+            ),
+            role="test",
+        )
         import_processors("sglang.srt.multimodal.processors")
         register_token_space_models()
         legacy = {
@@ -662,8 +693,8 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
                 hf_config = SimpleNamespace(model_type=model_type, architectures=[arch])
                 hf_config.thinker_config = hf_config
                 expected = _legacy_defaults(legacy[arch], hf_config)
-                expected["rgb_conversion"] = _STRATEGY_RGB_CONVERSION.get(
-                    strategy_class.__name__, expected["rgb_conversion"]
+                expected.update(
+                    _STRATEGY_LOADER_OVERRIDES.get(strategy_class.__name__, {})
                 )
                 with self.subTest(arch=arch, model_type=model_type):
                     self.assertEqual(
@@ -982,6 +1013,86 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
         self.assertNotEqual(
             self._item_hash(_PixelShapeStrategy, (1, 2)),
             self._item_hash(_PixelShapeStrategy, (2, 1)),
+        )
+
+    def test_mrope_fallback_rebuilds_fields_unless_the_spec_has_no_mrope(self):
+        """A spec without M-RoPE answers the fallback with none, also for int item fields
+        a rebuild could not concatenate; by default the strategy gets the rebuilt fields."""
+
+        class _MropeStrategy(_ImageWidthStrategy):
+            mm_item_fields = {"pixel_values": Modality.IMAGE, "width": Modality.IMAGE}
+
+            def compute_mrope_positions(self, output):
+                return output["width"].tolist(), None
+
+        class _NoMropeSpec(TokenSpaceServingSpec):
+            uses_mrope_positions = False
+
+        reset_context()
+        self.addCleanup(reset_context)
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            enable_token_space_processor=True,
+            mm_processor_worker_num=1,
+        )
+        publish(server_args, role="test")
+
+        def items(width_of):
+            return [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.ones(width, 1),
+                    offsets=[(start, start + width - 1)],
+                    model_specific_data={"width": width_of(width)},
+                )
+                for start, width in ((1, 2), (4, 3))
+            ]
+
+        input_ids = [1, IMAGE, IMAGE, 2, IMAGE, IMAGE, IMAGE]
+        # Int grids as legacy DeepSeek-V4.1 keeps n_vit_h and n_vit_w; tensors for M-RoPE.
+        for spec_class, width_of, positions in (
+            (_NoMropeSpec, int, (None, None)),
+            (
+                TokenSpaceServingSpec,
+                lambda width: torch.tensor([width]),
+                ([2, 3], None),
+            ),
+        ):
+            processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                _MropeStrategy, spec_class
+            )(None, server_args, _bare_tokenizer(), None)
+            self.addCleanup(processor.shutdown)
+            with self.subTest(spec=spec_class.__name__):
+                self.assertEqual(
+                    processor.compute_mrope_positions(input_ids, items(width_of)),
+                    positions,
+                )
+
+    def test_int_layout_fields_hash_as_their_int64_tensors(self):
+        """A layout field held as a plain int, e.g. a grid size after a split, must hash
+        as the int64 tensor torch.as_tensor makes of it, or item hashes shift with its type."""
+
+        def grid_strategy(as_value):
+            class _GridStrategy(_ImageWidthStrategy):
+                mm_item_fields = {
+                    "pixel_values": Modality.IMAGE,
+                    "grid_h": Modality.IMAGE,
+                }
+
+                def process_image(self, image, processor, preprocess_kwargs, **kwargs):
+                    return {
+                        "pixel_values": torch.zeros(2, 1),
+                        "grid_h": as_value(image.height),
+                        "num_image_tokens": [2],
+                    }
+
+            return _GridStrategy
+
+        self.assertEqual(
+            self._item_hash(grid_strategy(int), (1, 3)),
+            self._item_hash(grid_strategy(torch.tensor), (1, 3)),
         )
 
 
